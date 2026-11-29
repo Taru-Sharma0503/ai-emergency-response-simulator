@@ -1,0 +1,215 @@
+import pytest
+
+from app.models import (
+    Ambulance, AmbulanceStatus, Capability, Hospital, IncidentStatus, Severity,
+)
+from app.simulation.engine import Simulation, SimulationConfig
+from app.simulation.scenario import default_fleet, default_hospitals
+from app.simulation.synthetic_city import build_grid_city
+
+
+def quiet(**kw) -> SimulationConfig:
+    """Config with no random incidents or traffic, for scripted scenarios."""
+    return SimulationConfig(incident_probability=0.0, traffic_change_probability=0.0, **kw)
+
+
+def scripted(ambulances, hospitals, **kw) -> Simulation:
+    return Simulation(build_grid_city(), ambulances, hospitals, quiet(**kw))
+
+
+def full_sim(seed=0, policy="baseline") -> Simulation:
+    cfg = SimulationConfig(seed=seed, policy=policy)
+    return Simulation(build_grid_city(), default_fleet(), default_hospitals(), cfg)
+
+
+def fingerprint(sim: Simulation):
+    return [(e.tick, round(e.time_min, 6), e.event_type, e.entity_id) for e in sim.events]
+
+
+# ---- scripted timeline ------------------------------------------------
+def test_full_mission_timeline():
+    sim = scripted([Ambulance(1, 11)], [Hospital(1, 24, "H", 5)])
+    inc = sim.add_incident(12, Severity.HIGH)
+    sim.run(40)
+    times = {e.event_type: e.time_min for e in sim.events}
+    assert times["ambulance_dispatched"] == pytest.approx(0.0)
+    assert times["ambulance_arrived"] == pytest.approx(60 / 70)
+    assert times["scene_complete"] == pytest.approx(60 / 70 + 8.0)
+    # hospital route 12 -> 24: 2 arterial roads (60/70 min each) + 2 local roads (1.2 min each)
+    assert times["hospital_arrival"] == pytest.approx(60 / 70 + 8.0 + 2 * 60 / 70 + 2 * 1.2)
+    assert times["incident_resolved"] == pytest.approx(times["hospital_arrival"] + 5.0)
+    assert inc.status == IncidentStatus.RESOLVED
+    assert sim.ambulances[0].is_available
+    assert sim.ambulances[0].current_node_id == 24
+
+
+def test_response_time_distance_and_busy_time():
+    sim = scripted([Ambulance(1, 11)], [Hospital(1, 24, "H", 5)])
+    inc = sim.add_incident(12, Severity.HIGH)
+    sim.run(40)
+    assert sim.response_times_min[inc.id] == pytest.approx(60 / 70)
+    assert sim.ambulance_distance_km[1] == pytest.approx(5.0)  # 1 km out + 4 km to hospital
+    assert sim.ambulance_busy_min[1] == pytest.approx(18.0)    # 18 ticks, tick granularity
+
+
+def test_ambulance_already_at_incident_has_zero_response():
+    sim = scripted([Ambulance(1, 12)], [Hospital(1, 24, "H", 5)])
+    inc = sim.add_incident(12, Severity.HIGH)
+    sim.run(1)
+    assert sim.response_times_min[inc.id] == pytest.approx(0.0)
+    assert inc.status == IncidentStatus.ARRIVED
+
+
+def test_incident_status_flow_and_ambulance_statuses():
+    sim = scripted([Ambulance(1, 11)], [Hospital(1, 24, "H", 5)])
+    inc = sim.add_incident(12, Severity.HIGH)
+    seen = []
+    for _ in range(25):
+        sim.step()
+        if not seen or seen[-1][0] != inc.status:
+            seen.append((inc.status, sim.ambulances[0].status))
+    assert seen == [
+        (IncidentStatus.ARRIVED, AmbulanceStatus.AT_INCIDENT),
+        (IncidentStatus.TRANSPORTING, AmbulanceStatus.TO_HOSPITAL),
+        (IncidentStatus.RESOLVED, AmbulanceStatus.AVAILABLE),
+    ]
+
+
+def test_unknown_node_rejected():
+    sim = scripted([Ambulance(1, 0)], [Hospital(1, 24, "H", 5)])
+    with pytest.raises(ValueError):
+        sim.add_incident(999, Severity.LOW)
+
+
+def test_config_validation():
+    with pytest.raises(ValueError):
+        SimulationConfig(policy="teleport")
+    with pytest.raises(ValueError):
+        SimulationConfig(tick_minutes=0)
+    with pytest.raises(ValueError):
+        SimulationConfig(incident_probability=1.5)
+
+
+# ---- hospitals --------------------------------------------------------
+def test_full_hospital_makes_ambulance_wait_then_proceed_after_discharge():
+    sim = scripted(
+        [Ambulance(1, 11), Ambulance(2, 13)], [Hospital(1, 24, "H", 1)], patient_stay_min=20.0)
+    first = sim.add_incident(12, Severity.HIGH)
+    second = sim.add_incident(12, Severity.MEDIUM)
+    for _ in range(120):
+        sim.step()
+        h = sim.hospitals[0]
+        assert 0 <= h.occupied_capacity <= h.total_capacity
+    assert first.status == second.status == IncidentStatus.RESOLVED
+    starts = [e for e in sim.events if e.event_type == "transport_started"]
+    assert len(starts) == 2
+    discharge = next(e for e in sim.events if e.event_type == "patient_discharged")
+    assert starts[1].time_min >= discharge.time_min  # second waited for a free bed
+    assert sim.hospitals[0].occupied_capacity == 0
+
+
+def test_bed_released_after_patient_stay():
+    sim = scripted([Ambulance(1, 11)], [Hospital(1, 24, "H", 5)], patient_stay_min=30.0)
+    sim.add_incident(12, Severity.HIGH)
+    sim.run(20)
+    assert sim.hospitals[0].occupied_capacity == 1
+    sim.run(40)
+    assert sim.hospitals[0].occupied_capacity == 0
+
+
+def test_no_capable_hospital_leaves_ambulance_waiting():
+    trauma_only = Hospital(1, 24, "H", 5, 0, frozenset({Capability.TRAUMA}))
+    sim = scripted([Ambulance(1, 11)], [trauma_only])
+    inc = sim.add_incident(12, Severity.HIGH, Capability.GENERAL)
+    sim.run(60)
+    assert inc.status == IncidentStatus.ARRIVED
+    assert sim.ambulances[0].status == AmbulanceStatus.AT_INCIDENT
+
+
+# ---- unserved incidents -----------------------------------------------
+def test_incident_expires_when_no_ambulance_can_serve():
+    sim = scripted([], [Hospital(1, 24, "H", 5)], incident_timeout_ticks=5)
+    inc = sim.add_incident(12, Severity.HIGH)
+    sim.run(6)
+    assert inc.status == IncidentStatus.PENDING
+    sim.run(1)
+    assert inc.status == IncidentStatus.UNASSIGNED
+    assert any(e.event_type == "incident_unassigned" for e in sim.events)
+
+
+def test_unreachable_incident_expires_but_reachable_one_is_served():
+    sim = scripted([Ambulance(1, 0)], [Hospital(1, 0, "H", 5)], incident_timeout_ticks=3)
+    for road in sim.city.roads:
+        if road.to_node == 24:  # no road leads into node 24
+            sim.city.set_blocked(road.id, True)
+    unreachable = sim.add_incident(24, Severity.CRITICAL)
+    reachable = sim.add_incident(1, Severity.LOW)
+    sim.run(10)
+    assert unreachable.status == IncidentStatus.UNASSIGNED
+    assert reachable.status in (IncidentStatus.ARRIVED, IncidentStatus.TRANSPORTING,
+                                IncidentStatus.RESOLVED)
+
+
+# ---- determinism and fairness ------------------------------------------
+def test_same_seed_gives_identical_run():
+    a, b = full_sim(seed=7), full_sim(seed=7)
+    a.run(120)
+    b.run(120)
+    assert fingerprint(a) == fingerprint(b)
+    assert a.response_times_min == b.response_times_min
+
+
+def test_different_seeds_differ():
+    a, b = full_sim(seed=1), full_sim(seed=2)
+    a.run(120)
+    b.run(120)
+    assert fingerprint(a) != fingerprint(b)
+
+
+def test_policies_face_identical_incidents_and_traffic():
+    a, b = full_sim(seed=3, policy="baseline"), full_sim(seed=3, policy="optimal")
+    a.run(150)
+    b.run(150)
+
+    def world(sim):
+        return [(e.tick, e.event_type, e.entity_id, e.detail) for e in sim.events
+                if e.event_type in ("incident_created", "traffic_changed")]
+
+    assert world(a) == world(b)
+    assert len(world(a)) > 10
+
+
+def test_both_policies_resolve_incidents():
+    for policy in ("baseline", "optimal"):
+        sim = full_sim(seed=5, policy=policy)
+        sim.run(200)
+        assert sim.status_counts().get("RESOLVED", 0) > 5
+
+
+# ---- invariants over a long run -----------------------------------------
+@pytest.mark.parametrize("policy", ["baseline", "optimal"])
+def test_state_invariants_hold_every_tick(policy):
+    sim = full_sim(seed=11, policy=policy)
+    for _ in range(250):
+        sim.step()
+        busy = {a.id for a in sim.ambulances if not a.is_available}
+        assert busy == set(sim.missions)
+        incident_ids = [m.incident_id for m in sim.missions.values()]
+        assert len(incident_ids) == len(set(incident_ids))
+        for h in sim.hospitals:
+            assert 0 <= h.occupied_capacity <= h.total_capacity
+        for amb in sim.ambulances:
+            if not amb.is_available:
+                assert amb.assigned_incident_id == sim.missions[amb.id].incident_id
+        assert all(r.traffic_factor >= 1.0 for r in sim.city.roads)
+    for amb in sim.ambulances:
+        assert 0.0 <= sim.ambulance_busy_min[amb.id] <= sim.time_min + 1e-9
+
+
+def test_capability_rules_respected_end_to_end():
+    sim = full_sim(seed=9)
+    sim.run(250)
+    amb_cap = {a.id: a.capability for a in sim.ambulances}
+    for inc in sim.incidents:
+        if inc.required_capability == Capability.TRAUMA and inc.assigned_ambulance_id:
+            assert amb_cap[inc.assigned_ambulance_id] == Capability.TRAUMA
